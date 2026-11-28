@@ -43,7 +43,8 @@ public class ReplayService {
         snapshotRepository.findTopByAccountIdOrderByEventOffsetDesc((event.getAccountId())).ifPresentOrElse(
                 snapshot -> {
                     if (offset - snapshot.getEventOffset() >= SNAPSHOT_INTERVAL) {
-                        takeSnapshot(event.getAccountId(), calculateBalance(event.getAccountId(), snapshot, offset), partition, offset);
+                        takeSnapshot(event.getAccountId(), calculateBalance(event.getAccountId(), snapshot,
+                                offset, event), partition, offset);
                     }
                 },
                 () -> takeSnapshot(event.getAccountId(),
@@ -128,8 +129,8 @@ public class ReplayService {
         snapshotRepository.save(snapshot);
     }
 
-    private BigDecimal calculateBalance(UUID accountId, AccountSnapshot snapshot, long currentOffset) {
-
+    private BigDecimal calculateBalance(UUID accountId, AccountSnapshot snapshot,
+                                        long currentOffset, TransactionExecutedEvent currentEvent) {
         try (KafkaConsumer<String, TransactionExecutedEvent> consumer = createConsumer()) {
             TopicPartition topicPartition = new TopicPartition(TOPIC, snapshot.getPartition());
             consumer.assign(List.of(topicPartition));
@@ -150,7 +151,7 @@ public class ReplayService {
                     }
                 }
             }
-            return balance;
+            return applyEvent(balance, currentEvent, accountId);
         }
     }
 }
