@@ -46,7 +46,8 @@ public class ReplayService {
                         takeSnapshot(event.getAccountId(), calculateBalance(event.getAccountId(), snapshot, offset), partition, offset);
                     }
                 },
-                () -> takeSnapshot(event.getAccountId(), event.getAmount(), partition, offset)
+                () -> takeSnapshot(event.getAccountId(),
+                        applyEvent(BigDecimal.ZERO, event, event.getAccountId()), partition, offset)
         );
     }
 
