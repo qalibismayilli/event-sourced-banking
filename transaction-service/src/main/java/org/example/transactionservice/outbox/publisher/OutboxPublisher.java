@@ -8,6 +8,10 @@ import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.stereotype.Component;
 import tools.jackson.databind.ObjectMapper;
 
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+
 @Component
 @RequiredArgsConstructor
 public class OutboxPublisher {
@@ -24,10 +28,17 @@ public class OutboxPublisher {
     }
 
     public void publishTransactionExecutedEvent(TransactionExecutedEvent event) {
-        kafkaTemplate.send(
-                KafkaConfig.TRANSACTION_EXECUTED_TOPIC,
-                event.getAccountId().toString(),
-                event
-        );
+        try {
+            kafkaTemplate.send(
+                    KafkaConfig.TRANSACTION_EXECUTED_TOPIC,
+                    event.getAccountId().toString(),
+                    event
+            ).get(120, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted while publishing event", e);
+        } catch (ExecutionException | TimeoutException e) {
+            throw new IllegalStateException("Failed to publish event", e);
+        }
     }
 }

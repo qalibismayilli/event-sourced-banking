@@ -22,25 +22,25 @@ public class OutboxPublisher {
     private final KafkaTemplate<String, Object> kafkaTemplate;
 
     public void publish(OutboxMessage message) {
-        switch(message.getEventType()) {
-            case ACCOUNT_CREATED:
-                publishEventAndWait(KafkaConfig.ACCOUNT_CREATED_TOPIC,
-                        objectMapper.convertValue(message.getPayload(), AccountCreatedEvent.class));
-                break;
-            case ACCOUNT_CLOSED:
-                publishEventAndWait(KafkaConfig.ACCOUNT_CLOSED_TOPIC,
-                        objectMapper.convertValue(message.getPayload(), AccountClosedEvent.class));
-                break;
-            case ACCOUNT_FROZEN:
-                publishEventAndWait(KafkaConfig.ACCOUNT_FROZEN_TOPIC,
-                        objectMapper.convertValue(message.getPayload(), AccountFrozenEvent.class));
-                break;
+        switch (message.getEventType()) {
+            case ACCOUNT_CREATED -> {
+                AccountCreatedEvent event = objectMapper.convertValue(message.getPayload(), AccountCreatedEvent.class);
+                publishEventAndWait(KafkaConfig.ACCOUNT_CREATED_TOPIC, event.getAccountId().toString(), event);
+            }
+            case ACCOUNT_CLOSED -> {
+                AccountClosedEvent event = objectMapper.convertValue(message.getPayload(), AccountClosedEvent.class);
+                publishEventAndWait(KafkaConfig.ACCOUNT_CLOSED_TOPIC, event.getAccountId().toString(), event);
+            }
+            case ACCOUNT_FROZEN -> {
+                AccountFrozenEvent event = objectMapper.convertValue(message.getPayload(), AccountFrozenEvent.class);
+                publishEventAndWait(KafkaConfig.ACCOUNT_FROZEN_TOPIC, event.getAccountId().toString(), event);
+            }
         }
     }
 
-    private void publishEventAndWait(String topic, Object event) {
+    private void publishEventAndWait(String topic, String key, Object event) {
         try {
-            kafkaTemplate.send(topic, event).get(10, TimeUnit.SECONDS);
+            kafkaTemplate.send(topic, key, event).get(10, TimeUnit.SECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IllegalStateException("Interrupted while publishing event", e);
