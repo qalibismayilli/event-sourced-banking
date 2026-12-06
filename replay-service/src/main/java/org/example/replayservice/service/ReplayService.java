@@ -2,7 +2,6 @@ package org.example.replayservice.service;
 
 import lombok.RequiredArgsConstructor;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
-import org.apache.kafka.clients.consumer.ConsumerRecords;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.serialization.StringDeserializer;
@@ -58,38 +57,40 @@ public class ReplayService {
             Optional<AccountSnapshot> snapshot = snapshotRepository
                     .findTopByAccountIdAndSnapshotTimeBeforeOrderBySnapshotTimeDesc(accountId, date);
 
-            TopicPartition topicPartition;
-            long startOffset;
+            List<TopicPartition> partitions;
 
             if (snapshot.isPresent()) {
-                topicPartition = new TopicPartition(TOPIC, snapshot.get().getPartition());
-                startOffset = snapshot.get().getEventOffset()+1;
+                TopicPartition topicPartition = new TopicPartition(TOPIC, snapshot.get().getPartition());
+                partitions = List.of(topicPartition);
+                consumer.assign(partitions);
+                consumer.seek(topicPartition, snapshot.get().getEventOffset() + 1);
             } else {
-                topicPartition = new TopicPartition(TOPIC, 0);
-                startOffset = 0;
+                partitions = consumer.partitionsFor(TOPIC).stream()
+                        .map(p -> new TopicPartition(TOPIC, p.partition()))
+                        .toList();
+                consumer.assign(partitions);
+                consumer.seekToBeginning(partitions);
             }
 
-            consumer.assign(List.of(topicPartition));
-            consumer.seek(topicPartition, startOffset);
-
+            Map<TopicPartition, Long> endOffsets = consumer.endOffsets(partitions);
             BigDecimal balance = snapshot.map(AccountSnapshot::getBalance).orElse(BigDecimal.ZERO);
             int eventsReplayed = 0;
+            long deadline = System.currentTimeMillis() + 30_000;
 
-            while (true) {
-                ConsumerRecords<String, TransactionExecutedEvent> records = consumer.poll(Duration.ofMillis(500));
-                if (records.isEmpty()) break;
-
-                for (ConsumerRecord<String, TransactionExecutedEvent> record : records) {
+            while (partitions.stream().anyMatch(tp -> consumer.position(tp) < endOffsets.get(tp))) {
+                if (System.currentTimeMillis() > deadline) {
+                    throw new IllegalStateException("Replay timed out for account " + accountId);
+                }
+                for (ConsumerRecord<String, TransactionExecutedEvent> record : consumer.poll(Duration.ofMillis(500))) {
                     TransactionExecutedEvent event = record.value();
 
                     if (!event.getAccountId().equals(accountId)) continue;
-                    if (event.getCreatedDate().isAfter(date)) continue ;
+                    if (event.getCreatedDate().isAfter(date)) continue;
 
                     balance = applyEvent(balance, event, accountId);
                     eventsReplayed++;
                 }
             }
-
             return AccountStateResponseDto.builder()
                     .accountId(accountId)
                     .balance(balance)
@@ -134,16 +135,18 @@ public class ReplayService {
         try (KafkaConsumer<String, TransactionExecutedEvent> consumer = createConsumer()) {
             TopicPartition topicPartition = new TopicPartition(TOPIC, snapshot.getPartition());
             consumer.assign(List.of(topicPartition));
-            consumer.seek(topicPartition, snapshot.getEventOffset()+1);
+            consumer.seek(topicPartition, snapshot.getEventOffset() + 1);
+
             BigDecimal balance = snapshot.getBalance();
+            long deadline = System.currentTimeMillis() + 30_000;
 
-            outer:
-            while (true) {
-                ConsumerRecords<String, TransactionExecutedEvent> records = consumer.poll(Duration.ofMillis(500));
-                if (records.isEmpty()) break;
+            while (consumer.position(topicPartition) < currentOffset) {
+                if (System.currentTimeMillis() > deadline) {
+                    throw new IllegalStateException("Snapshot calculation timed out for account " + accountId);
+                }
 
-                for (ConsumerRecord<String, TransactionExecutedEvent> record : records) {
-                    if (record.offset() >= currentOffset) break outer;
+                for (ConsumerRecord<String, TransactionExecutedEvent> record : consumer.poll(Duration.ofMillis(500))) {
+                    if (record.offset() >= currentOffset) break;
 
                     TransactionExecutedEvent event = record.value();
                     if (event.getAccountId().equals(accountId)) {
