@@ -1,155 +1,76 @@
-# Event-Sourced Banking (Kafka-Based Demo)
+# Event-Sourced Banking
 
-## Overview
+A small banking simulation that shows how account state can be rebuilt from a Kafka event log using **snapshots and offset-based replay**. Events are published reliably with the **Transactional Outbox** pattern.
 
-This project demonstrates **Event Sourcing** concepts using Apache Kafka in a simplified banking domain.
-The focus is on how state can be reconstructed from a sequence of events rather than being stored directly.
-
-The system shows:
-
-- Event-driven data flow
-- Transactional Outbox Pattern with retry mechanism
-- Idempotent event publishing
-- Snapshot-based optimization
-- Offset-based replay
-- Deterministic state reconstruction
-- Service discovery with Consul
-- API routing with Spring Cloud Gateway
-
----
+> Portfolio project, simplified on purpose.
 
 ## Architecture
 
-The system consists of the following services:
-
-- **Transaction Service** — Accepts deposit, withdraw, and transfer requests. Persists transactions and publishes events via the Outbox pattern.
-- **Account Service** — Consumes transaction events and updates account state (acts as a projection). Publishes account lifecycle events (created, closed, frozen) via the Outbox pattern.
-- **Replay Service** — Reconstructs account state at any given point in time using snapshots and incremental event replay.
-- **Notification Service** — Consumes all domain events and simulates notification delivery (e.g. logging).
-- **Gateway** — Single entry point. Routes requests to the appropriate service via Consul-based load balancing.
-- **Shared Events Module** — Defines event contracts shared across all services.
-
----
-
-## Infrastructure
-
-| Component | Details                              |
-|-----------|--------------------------------------|
-| Kafka     | 3-node KRaft cluster (no ZooKeeper)  |
-| Database  | PostgreSQL (separate DB per service) |
-| Discovery | Consul                               |
-| Gateway   | Spring Cloud Gateway                 |
-
-Kafka is configured with:
-- `acks=all`
-- `min.insync.replicas=2`
-- `enable.idempotence=true`
-
----
-
-## Core Concept
-
-Instead of persisting only the current state (e.g. account balance), the system stores a sequence of domain events:
-
-- Deposit
-- Withdraw
-- Transfer
-
-The current state is derived by replaying these events in order.
-
----
-
-## Event Flow
-
-1. A transaction request arrives at the Transaction Service
-2. The transaction is persisted to the database
-3. An `OutboxMessage` is saved in the same transaction (atomicity guaranteed)
-4. The Outbox scheduler picks up pending messages and publishes them to Kafka
-5. The Account Service consumes the event and updates the account balance
-6. The Account Service publishes account lifecycle events (e.g. `AccountCreatedEvent`) via its own Outbox
-7. The Notification Service consumes all domain events
-
----
-
-## Outbox Pattern
-
-Both the Transaction Service and Account Service implement the Transactional Outbox pattern to guarantee at-least-once delivery.
-
-**Flow:**
-```
-DB transaction:
-  save entity  +  save OutboxMessage (PENDING)
-
-Scheduler (every 5s):
-  fetch PENDING messages (FOR UPDATE SKIP LOCKED)
-  publish to Kafka
-  mark as COMPLETED
-
-On failure:
-  retry up to 3 times → mark as FAILED
-
-Scheduler (every 10min):
-  retry FAILED messages up to 10 times → mark as CANCELLED
+```mermaid
+flowchart LR
+    C[Client] --> G[Gateway :1210]
+    G --> T[Transaction Service]
+    G --> A[Account Service]
+    G --> R[Replay Service]
+    T -- outbox --> K[(Kafka<br/>transaction-executed-events-topic)]
+    A -- outbox --> K2[(Kafka<br/>account-* topics)]
+    K --> A
+    K --> R
+    K --> N[Notification Service]
+    K2 --> N
 ```
 
-`FOR UPDATE SKIP LOCKED` ensures safe concurrent processing across multiple service instances.
+| Service | Role |
+|---|---|
+| **Transaction Service** | Handles deposit, withdraw and transfer requests; publishes `TransactionExecutedEvent` via an outbox. |
+| **Account Service** | Maintains account balances from transaction events; publishes account lifecycle events (created, frozen, closed) via its own outbox. |
+| **Replay Service** | Takes snapshots and reconstructs an account's balance at a given point in time. |
+| **Notification Service** | Consumes domain events and simulates notifications (logging). |
+| **Gateway** | Single entry point, routes through Consul. |
+| **Shared Events** | Event contracts shared by all services. |
 
----
+**Stack:** Java 17, Spring Boot 4, Spring Cloud (Gateway, Consul), Kafka 3-node KRaft cluster, PostgreSQL, Gradle, Docker Compose.
 
-## Snapshot Strategy
+## How replay works
 
-To avoid replaying the entire event log from the beginning:
+1. Find the latest snapshot taken before the requested time.
+2. Read the snapshot's partition starting from `snapshotOffset + 1`.
+3. Apply the account's events up to the requested time and return the balance.
 
-- Snapshots are taken every **100 events** per account
-- Each snapshot stores:
-  - Account balance
-  - Kafka partition
-  - Kafka offset
-  - Snapshot timestamp
+With no snapshot, all partitions are read from the beginning.
 
-### Replay Algorithm
+## Design decisions
 
-1. Find the latest snapshot before the requested timestamp
-2. Seek to `snapshotOffset + 1`
-3. Replay events up to the requested timestamp
-4. Return the reconstructed state
+- **Partition key = `accountId`.** All events of one account land in the same partition, so their order is preserved.
+- **Offset-based snapshots.** A snapshot at offset *N* includes event *N*; replay resumes at *N + 1*. A new snapshot is taken once the partition has advanced at least 100 offsets since the account's last one. Offsets give a strict order within a partition, while timestamps can drift because of outbox delays and retries.
+- **Outbox, at-least-once delivery.** The entity and its outbox message are saved in one database transaction. Pending messages are claimed with `FOR UPDATE SKIP LOCKED`, so several instances can run safely.
 
----
+  ```
+  DB transaction:
+    save entity + save OutboxMessage (PENDING)
 
-## Design Decisions
+  Scheduler (every 5s):
+    fetch PENDING (FOR UPDATE SKIP LOCKED) -> publish to Kafka -> mark COMPLETED
+    on failure: retry up to 3 times -> mark FAILED
 
-### Partitioning
+  Scheduler (every 10 min):
+    retry FAILED up to 10 more times -> mark CANCELLED
+  ```
 
-Kafka messages are produced with `accountId` as the key. This ensures:
-- All events for a given account land in the same partition
-- Ordering is preserved during replay
+- **Producer durability.** `acks=all`, `min.insync.replicas=2`, 3 partitions and 3 replicas per topic. Idempotence only covers the producer's own retries, not a message the outbox publishes twice.
 
-### Offset-Based Boundaries
+## Running locally
 
-Replay is bounded using Kafka offsets rather than timestamps. This guarantees consistent and repeatable state reconstruction regardless of consumer timing.
+1. `docker compose up -d` (Consul, PostgreSQL, 3 Kafka brokers).
+2. Create the databases `account_db`, `transaction_db`, `replay_db`.
+3. Start Account, Transaction, Replay, Notification services and the Gateway (IDE or `./gradlew bootRun`).
 
-### Idempotent Producer
+Gateway endpoints (port `1210`):
 
-All Kafka producers are configured with `enable.idempotence=true` and `acks=all`, preventing duplicate messages in case of retries.
-
----
-
-## Trade-offs & Intentional Simplifications
-
-The following concerns are simplified to keep the focus on event sourcing:
-
-- **Idempotent consumers** — Not implemented. Duplicate event consumption could lead to incorrect balance updates.
-- **Distributed transaction guarantees** — No saga pattern. The Transaction Service marks all transactions as `SUCCESS` without confirming the Account Service result.
-- **Dead-letter queue** — After max retries, messages are marked `CANCELLED` in the outbox but not forwarded to a DLQ topic.
-
-These topics are addressed in separate projects.
-
----
-
-## Purpose
-
-This repository is intended to:
-
-- Demonstrate practical event sourcing with Kafka
-- Show the Transactional Outbox pattern in a microservices context
-- Provide a clear implementation of snapshot-based replay logic
+| Method | Path |
+|---|---|
+| POST | `/api/v1/account/create` |
+| GET | `/api/v1/account/{accountId}` |
+| PATCH | `/api/v1/account/{accountId}/freeze` · `/close` |
+| POST | `/api/v1/transactions/deposit` · `/withdraw` · `/transfer` |
+| POST | `/api/v1/replay/replay-at` |
